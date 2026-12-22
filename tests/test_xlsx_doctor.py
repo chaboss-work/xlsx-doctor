@@ -208,5 +208,124 @@ class Readers(unittest.TestCase):
         self.assertEqual(frame.to_dict("list"), {"item": ["bolt"], "price": [4.5]})
 
 
+NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+
+
+def inline_book(cells, strings=None):
+    """A small workbook whose text cells are written inline. `strings` adds an existing string table."""
+    types = ('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+             '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+             '<Default Extension="xml" ContentType="application/xml"/>'
+             '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.'
+             'spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType='
+             '"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>')
+    office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    rels = (f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'<Relationship Id="rId1" Type="{office}/worksheet" Target="worksheets/sheet1.xml"/>')
+    if strings:
+        types += ('<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-'
+                  'officedocument.spreadsheetml.sharedStrings+xml"/>')
+        rels += f'<Relationship Id="rId2" Type="{office}/sharedStrings" Target="sharedStrings.xml"/>'
+    parts = {
+        "[Content_Types].xml": types + "</Types>",
+        "_rels/.rels": ('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                        f'<Relationship Id="rId1" Type="{office}/officeDocument" Target="xl/workbook.xml"/>'
+                        '</Relationships>'),
+        "xl/workbook.xml": (f'<workbook {NS} xmlns:r="{office}"><sheets><sheet name="S" sheetId="1" r:id="rId1"/>'
+                            '</sheets></workbook>'),
+        "xl/_rels/workbook.xml.rels": rels + "</Relationships>",
+        "xl/worksheets/sheet1.xml": f'<worksheet {NS}><sheetData><row r="1">{cells}</row></sheetData></worksheet>',
+    }
+    if strings:
+        parts["xl/sharedStrings.xml"] = strings
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, text in parts.items():
+            archive.writestr(name, text)
+    return out.getvalue()
+
+
+def part(data, name):
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        return archive.read(name).decode()
+
+
+INLINE = ('<c r="A1" s="3" t="inlineStr"><is><t>bolt &amp; nut</t></is></c><c r="B1"><v>4.5</v></c>'
+          '<c r="C1" t="inlineStr"><is><r><rPr><b/></rPr><t>big</t></r><r><t xml:space="preserve"> one</t></r></is></c>'
+          '<c r="D1" t="inlineStr"><is><t>bolt &amp; nut</t></is></c>')
+
+
+class SharedStringsTest(unittest.TestCase):
+    def test_new_table(self):
+        data = inline_book(INLINE)
+        self.assertEqual(doc.count_inline_strings(data), 3)
+        done = doc.to_shared_strings(data)
+        self.assertEqual(doc.count_inline_strings(done), 0)
+        self.assertTrue(doc.diagnose(done).ok)
+        sheet = part(done, "xl/worksheets/sheet1.xml")
+        self.assertIn('<c r="A1" s="3" t="s"><v>0</v></c><c r="B1"><v>4.5</v></c>', sheet)
+        self.assertIn('<c r="D1" t="s"><v>0</v></c>', sheet)       # equal texts share one entry
+        table = part(done, "xl/sharedStrings.xml")
+        self.assertEqual(table.count("<si>"), 2)
+        self.assertIn("<si><r><rPr><b/></rPr><t>big</t></r>", table)       # formatting is kept
+        self.assertIn('PartName="/xl/sharedStrings.xml"', part(done, "[Content_Types].xml"))
+        self.assertIn('Id="rId2"', part(done, "xl/_rels/workbook.xml.rels"))
+        self.assertEqual(part(done, "xl/workbook.xml"), part(data, "xl/workbook.xml"))
+
+    def test_existing_table_is_extended(self):
+        old = f'<sst {NS} count="1" uniqueCount="1"><si><t>old</t></si></sst>'
+        done = doc.to_shared_strings(inline_book('<c r="A1" t="s"><v>0</v></c>' + INLINE.replace("A1", "E1"), old))
+        self.assertIn('<c r="A1" t="s"><v>0</v></c>', part(done, "xl/worksheets/sheet1.xml"))
+        self.assertIn('t="s"><v>1</v>', part(done, "xl/worksheets/sheet1.xml"))
+        table = part(done, "xl/sharedStrings.xml")
+        self.assertTrue(table.index("old") < table.index("bolt"))
+        self.assertNotIn("uniqueCount", table)
+
+    def test_nothing_to_do(self):
+        data = workbook()
+        self.assertIs(doc.to_shared_strings(data) if not doc.count_inline_strings(data) else data, data)
+        with self.assertRaises(ValueError):
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, "w") as archive:
+                archive.writestr("a.txt", "a")
+            doc.to_shared_strings(out.getvalue())
+
+    @unittest.skipUnless(has("openpyxl"), "openpyxl is not installed")
+    def test_openpyxl_reads_the_same(self):
+        import openpyxl
+        book = openpyxl.Workbook(write_only=True)
+        sheet = book.create_sheet()
+        rows = [["name", "note", "qty"], ["Анна & Co", " leading space", 5], ["<tag>", "two\nlines", None], ["Анна & Co", "", 7]]
+        for row in rows:
+            sheet.append(row)
+        out = io.BytesIO()
+        book.save(out)
+        data = out.getvalue()
+        done = doc.to_shared_strings(data)
+        self.assertGreater(doc.count_inline_strings(data), 0)
+        self.assertEqual(doc.count_inline_strings(done), 0)
+
+        def values(raw):
+            return [list(r) for r in openpyxl.load_workbook(io.BytesIO(raw)).active.values]
+        self.assertEqual(values(done), values(data))
+        if has("python_calamine"):
+            from python_calamine import CalamineWorkbook
+
+            def rows_of(raw):
+                return CalamineWorkbook.from_filelike(io.BytesIO(raw)).get_sheet_by_index(0).to_python()
+            self.assertEqual(rows_of(done), rows_of(data))
+
+    def test_command_line(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "a.xlsx"
+            path.write_bytes(inline_book(INLINE))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(doc.main([str(path), "--shared-strings"]), 0)
+            self.assertIn("3 text cells moved", out.getvalue())
+            self.assertEqual(doc.count_inline_strings((Path(folder) / "a.shared.xlsx").read_bytes()), 0)
+            self.assertEqual(path.read_bytes(), inline_book(INLINE))
+
+
 if __name__ == "__main__":
     unittest.main()
