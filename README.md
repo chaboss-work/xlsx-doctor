@@ -43,6 +43,17 @@ df = pd.read_excel(io.BytesIO(fix_bytes(raw)), engine="calamine")
 The content is not touched. If there is nothing to repair, you get the same object back.
 When calamine ships its own fix, you can delete the call.
 
+## Text cells that another program shows as empty
+Some libraries write text straight into the sheet (`inlineStr`) instead of the shared string table. openpyxl 3.1.5 does
+this for every text cell. Excel reads both, but some importers only look at the table and show empty cells
+([nextcloud/tables#3541](https://github.com/nextcloud/tables/issues/3541)).
+
+```bash
+python xlsx_doctor.py report.xlsx --shared-strings    # write report.shared.xlsx
+```
+
+In code: `to_shared_strings(raw_bytes)`. Values, formats and formatted text stay the same, the text only moves.
+
 ## What it recognises
 
 | The file is really | Repaired? | What it tells you |

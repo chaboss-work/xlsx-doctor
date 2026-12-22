@@ -4,6 +4,8 @@
     python xlsx_doctor.py report.xlsx              explain what is wrong
     python xlsx_doctor.py report.xlsx --fix        write report.fixed.xlsx
     python xlsx_doctor.py ./inbox --fix            check a whole folder
+    python xlsx_doctor.py report.xlsx --shared-strings
+                                                   store text the way Excel does
 
 In code, before python-calamine or pandas:
 
@@ -18,13 +20,14 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import re
 import struct
 import sys
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 EXCEL_SUFFIXES = {".xlsx", ".xlsm", ".xltx", ".xltm", ".xlsb", ".xls"}
 FLAG_ENCRYPTED, FLAG_DESCRIPTOR = 0x01, 0x08
 ZIP64 = 0xFFFFFFFF
@@ -215,6 +218,82 @@ def fix_bytes(data: bytes) -> bytes:
     return bytes(fixed)
 
 
+# --- inline strings -> shared strings -------------------------------------------------------------
+# openpyxl and some export tools write text inside the cell (t="inlineStr"). That is valid, but some
+# importers skip such cells and load nothing. Excel itself keeps text in xl/sharedStrings.xml.
+
+STRINGS_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"
+STRINGS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings"
+MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+INLINE_CELL = re.compile(
+    rb'<c(?P<before>\s[^<>]*?)?\st="inlineStr"(?P<after>[^<>]*)>\s*'
+    rb"<is>(?P<text>.*?)</is>\s*</c>", re.S)
+SHEET = re.compile(r"xl/worksheets/[^/]+\.xml")
+
+
+def count_inline_strings(data: bytes) -> int:
+    """How many cells keep their text inside the cell."""
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        return sum(len(INLINE_CELL.findall(archive.read(n)))
+                   for n in archive.namelist() if SHEET.fullmatch(n))
+
+
+def to_shared_strings(data: bytes) -> bytes:
+    """Return a copy with every inline string moved to xl/sharedStrings.xml, as Excel does.
+
+    Formatting inside the text is kept. Everything else in the workbook stays byte for byte the same.
+    Returns the same object if there is nothing to move.
+    """
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        infos = archive.infolist()
+        parts = {i.filename: archive.read(i) for i in infos}
+    if "xl/workbook.xml" not in parts:
+        raise ValueError("this is not an .xlsx workbook")
+    if not any(INLINE_CELL.search(parts[n]) for n in parts if SHEET.fullmatch(n)):
+        return data
+
+    name = "xl/sharedStrings.xml"
+    table = parts.get(name)
+    if table is None:
+        table = (f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                 f'<sst xmlns="{MAIN_NS}"></sst>').encode()
+        types, rels = "[Content_Types].xml", "xl/_rels/workbook.xml.rels"
+        if b"</Types>" not in parts.get(types, b"") or b"</Relationships>" not in parts.get(rels, b""):
+            raise ValueError("the workbook uses an unusual XML layout; open and save it in Excel")
+        parts[types] = parts[types].replace(
+            b"</Types>", f'<Override PartName="/{name}" ContentType="{STRINGS_TYPE}"/></Types>'.encode())
+        used = set(re.findall(rb'\sId="([^"]+)"', parts[rels]))
+        new_id = next(i for i in (f"rId{n}".encode() for n in range(1, len(used) + 2)) if i not in used)
+        parts[rels] = parts[rels].replace(
+            b"</Relationships>", b'<Relationship Id="' + new_id + b'" Type="' + STRINGS_REL.encode()
+            + b'" Target="sharedStrings.xml"/></Relationships>')
+    elif b"</sst>" not in table:
+        raise ValueError("the workbook uses an unusual XML layout; open and save it in Excel")
+
+    start = len(re.findall(rb"<si[\s>/]", table))
+    index: dict[bytes, int] = {}
+
+    def move(match: re.Match[bytes]) -> bytes:
+        number = index.setdefault(match["text"], start + len(index))
+        return (b"<c" + (match["before"] or b"") + b' t="s"' + match["after"]
+                + b"><v>" + str(number).encode() + b"</v></c>")
+
+    for part in parts:
+        if SHEET.fullmatch(part):
+            parts[part] = INLINE_CELL.sub(move, parts[part])
+    items = b"".join(b"<si>" + text + b"</si>" for text in index)
+    table = re.sub(rb'\s(?:count|uniqueCount)="\d+"', b"", table, count=2)      # optional, now outdated
+    parts[name] = table.replace(b"</sst>", items + b"</sst>")
+
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        for info in infos:
+            archive.writestr(info, parts[info.filename], compress_type=info.compress_type)
+        if name not in {i.filename for i in infos}:
+            archive.writestr(name, parts[name])
+    return out.getvalue()
+
+
 def same_content(before: bytes, after: bytes) -> bool:
     """True if both archives hold the same parts with the same bytes."""
     with zipfile.ZipFile(io.BytesIO(before)) as a, zipfile.ZipFile(io.BytesIO(after)) as b:
@@ -226,7 +305,7 @@ def _files(paths: list[str]) -> list[Path]:
     for item in map(Path, paths):
         if item.is_dir():
             found += sorted(p for p in item.rglob("*") if p.suffix.lower() in EXCEL_SUFFIXES
-                            and ".fixed" not in p.suffixes and not p.name.startswith("~$"))
+                            and not {".fixed", ".shared"} & set(p.suffixes) and not p.name.startswith("~$"))
         else:
             found.append(item)
     return found
@@ -237,13 +316,16 @@ def main(argv: list[str] | None = None) -> int:
         prog="xlsx-doctor", description="Explain why an Excel file does not open in Python.")
     parser.add_argument("paths", nargs="+", help="files or folders")
     parser.add_argument("--fix", action="store_true", help="write a repaired copy: name.fixed.xlsx")
+    parser.add_argument("--shared-strings", action="store_true",
+                        help="write name.shared.xlsx with text stored the way Excel does")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
 
     results, exit_code = [], 0
     for path in _files(args.paths):
-        row = {"file": str(path), "kind": "unreadable", "problems": [], "fixed": None}
+        row = {"file": str(path), "kind": "unreadable", "problems": [], "fixed": None,
+               "inline_strings": 0, "converted": None}
         results.append(row)
         try:
             data = path.read_bytes()
@@ -262,6 +344,18 @@ def main(argv: list[str] | None = None) -> int:
             if diagnose(fixed).ok and same_content(data, fixed):
                 target.write_bytes(fixed)
                 row["fixed"] = str(target)
+        if report.ok or row["fixed"]:
+            good = fix_bytes(data)
+            row["inline_strings"] = count_inline_strings(good)
+            if args.shared_strings and row["inline_strings"]:
+                target = path.with_name(f"{path.stem}.shared{path.suffix}")
+                try:
+                    target.write_bytes(to_shared_strings(good))
+                    row["converted"] = str(target)
+                except ValueError as error:
+                    row["problems"].append({"code": "layout", "message": f"Not converted: {error}.",
+                                            "advice": "The original file is unchanged."})
+                    exit_code = max(exit_code, 1)
 
     if args.json:
         print(json.dumps(results, indent=2, ensure_ascii=False))
@@ -274,6 +368,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {problem['message']}\n    {problem['advice']}")
         if row["fixed"]:
             print(f"  Repaired copy: {row['fixed']} (all parts identical to the original)")
+        if row["converted"]:
+            print(f"  {row['inline_strings']} text cells moved to shared strings: {row['converted']}")
+        elif row["inline_strings"]:
+            print(f"  Note: {row['inline_strings']} text cells are inline strings. That is valid, but if a "
+                  "program imports nothing from this file, try --shared-strings.")
     return exit_code
 
 
